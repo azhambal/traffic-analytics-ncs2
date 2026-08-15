@@ -1,0 +1,74 @@
+{
+  "source": {
+    "url": "https://s53.nysdot.skyvdn.com:443/rtplive/TA_112/playlist.m3u8",
+    "name": "I-90 WB 421 @ St. Paul, Buffalo",
+    "width": 512,
+    "height": 288,
+    "reconnect_min_s": 2,
+    "reconnect_max_s": 60,
+    "read_timeout_s": 15,
+    "frame_timeout_s": 30
+  },
+  "detector": {
+    "model": "/home/me/ncs2/models/vehicle-detection-0201/FP16/vehicle-detection-0201.xml",
+    "device": "MYRIAD",
+    "streams": 2,
+    "threshold": 0.3,
+    "max_pending": 24
+  },
+  "classifier": {
+    "enabled": true,
+    "model": "/home/me/ncs2/models/vehicle-attributes-recognition-barrier-0039/FP16/vehicle-attributes-recognition-barrier-0039.xml",
+    "device": "MYRIAD",
+    "min_box_px": 24,
+    "max_votes": 3
+  },
+  "tracker": {
+    "iou_threshold": 0.2,
+    "distance_gate": 1.2,
+    "size_ratio_limit": 2.5,
+    "max_misses": 8,
+    "min_hits": 3
+  },
+  "counting": {
+    "_comment": "The two carriageways are separated by a concrete barrier running roughly through (0.08,0.92)-(0.55,0.56). Each line must lie entirely inside its own carriageway: a single shared line would only cover the far road partially. Calibrated 2026-08-15, after NYSDOT re-aimed the camera overnight and the frame shifted down by ~0.27 of its height (the barrier used to run through (0.05,0.66)-(0.35,0.47)). The p1->p2 orientation (down and to the right) sets the sign in counter._side and must not be changed, or the directions swap. The far line sits closer to the left edge of the frame on purpose: further down the road, vehicles on the far carriageway get small and the detector picks them up four times less often (310 tracks on x 0.16-0.28 against 72 on x 0.34-0.46).",
+    "lines": [
+      {
+        "name": "I-90 westbound (near)",
+        "p1": [
+          0.35,
+          0.715
+        ],
+        "p2": [
+          0.5,
+          0.945
+        ],
+        "positive_direction": "wrong way",
+        "negative_direction": "west"
+      },
+      {
+        "name": "I-90 eastbound (far)",
+        "p1": [
+          0.185,
+          0.68
+        ],
+        "p2": [
+          0.255,
+          0.795
+        ],
+        "positive_direction": "east",
+        "negative_direction": "wrong way"
+      }
+    ]
+  },
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "stream_fps": 12,
+    "jpeg_quality": 75
+  },
+  "log_level": "INFO",
+  "stall_timeout_s": 30,
+  "dead_timeout_s": 600,
+  "memory_limit_mb": 420
+}

@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OpenVINO models: FP16 IR files are fetched at deploy time, not versioned.
+# See README for the Open Model Zoo download URL.
+models/
+*.blob
+
+# Script outputs
+clip.mp4
+detected.jpg
+annotated.jpg
+frame_annotated.jpg
+
+# Local overrides and secrets
+config.local.json
+.env
+
+# Editors and tooling
+.claude/
+.vscode/
+.idea/
+*.swp
+.DS_Store

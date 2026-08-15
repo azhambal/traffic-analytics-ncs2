@@ -1,0 +1,60 @@
+[Unit]
+Description=Traffic analytics on NCS2
+Documentation=https://github.com/USER/traffic-analytics-ncs2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=me
+Group=users
+WorkingDirectory=/home/me/ncs2/service
+
+# The OpenVINO environment is spelled out instead of sourcing setupvars.sh:
+# this way the unit does not depend on a shell and is easier to read.
+Environment=INTEL_OPENVINO_DIR=/opt/intel/openvino_2022
+Environment=LD_LIBRARY_PATH=/opt/intel/openvino_2022/runtime/lib/aarch64
+Environment=PYTHONPATH=/opt/intel/openvino_2022/python/python3.9
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/usr/bin/python3 /home/me/ncs2/service/run.py --config /home/me/ncs2/service/config.json
+
+Restart=always
+RestartSec=5
+# Unloading the stick cleanly takes seconds; do not let systemd wait forever
+TimeoutStopSec=20
+# After a failure the stick needs 7-11 s to recompile the model, so a burst of
+# back-to-back restarts is pointless
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+# Memory ceiling: the board has only 909 MB, a leak must not take the system
+# down with it. Note that on Raspberry Pi OS the cgroup memory controller is
+# off by default and this silently does nothing until cgroup_enable=memory is
+# added to /boot/cmdline.txt -- see service/README.md.
+MemoryMax=400M
+
+# Leave one and a half cores to the system. Last time the service together
+# with a hung stick ate so much that sshd could not even send its banner, and
+# the board could not be logged into without a power cycle.
+CPUQuota=250%
+CPUWeight=50
+
+# Privilege limits. Access to the stick comes from membership in the users
+# group (udev rule 97-myriad-usbboot.rules), to the hardware decoder from video.
+SupplementaryGroups=video plugdev
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/me/ncs2
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=traffic
+
+[Install]
+WantedBy=multi-user.target

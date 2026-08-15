@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic analytics — NCS2</title>
+<style>
+  :root {
+    --bg: #0e1014;
+    --panel: #161920;
+    --panel-2: #1d212a;
+    --line: #262b36;
+    --text: #e7e9ef;
+    --muted: #8b93a7;
+    --go: #35d07f;
+    --warn: #f5a524;
+    --stop: #ff5a5f;
+    --accent: #6ea8fe;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+    padding: 16px 20px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  .src { color: var(--muted); font-size: 13px; }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--go);
+    display: inline-block; margin-right: 6px;
+  }
+  .dot.stale { background: var(--stop); }
+  main {
+    display: grid; grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 16px; padding: 16px 20px; align-items: start;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .video {
+    background: #000; border: 1px solid var(--line); border-radius: var(--radius);
+    overflow: hidden; line-height: 0; position: relative; min-height: 120px;
+  }
+  .video img { width: 100%; height: auto; display: block; image-rendering: auto; }
+  .video img.stale { filter: grayscale(1) brightness(.55); }
+  .banner {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    padding: 8px 12px; font: 13px/1.4 system-ui, sans-serif;
+    background: rgba(14, 16, 20, .88); color: var(--warn);
+    border-top: 1px solid var(--line);
+  }
+  .banner[hidden] { display: none; }
+  aside { display: flex; flex-direction: column; gap: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 14px;
+  }
+  .card h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 0 0 10px; font-weight: 600;
+  }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .metric { background: var(--panel-2); border-radius: 8px; padding: 9px 11px; }
+  .metric .v {
+    font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 0; font-size: 13px; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; }
+  td.num { text-align: right; font-weight: 600; }
+  .line-block + .line-block { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .line-name { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .events { max-height: 260px; overflow-y: auto; }
+  .event {
+    display: flex; justify-content: space-between; gap: 8px;
+    padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px;
+  }
+  .event:last-child { border-bottom: 0; }
+  .event .meta { color: var(--muted); font-size: 12px; }
+  .chip {
+    display: inline-block; padding: 1px 7px; border-radius: 20px;
+    background: var(--panel-2); color: var(--accent); font-size: 11px;
+  }
+  footer { color: var(--muted); font-size: 12px; padding: 0 20px 20px; }
+  .empty { color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="dot" id="live"></span>Traffic analytics</h1>
+  <span class="src" id="source">loading…</span>
+</header>
+
+<main>
+  <div class="video">
+    <img id="video" alt="Video stream with detection overlay">
+    <div class="banner" id="videoBanner" hidden></div>
+  </div>
+
+  <aside>
+    <div class="card">
+      <h2>Pipeline</h2>
+      <div class="metrics">
+        <div class="metric"><div class="v" id="fps">—</div><div class="k">frames/s</div></div>
+        <div class="metric"><div class="v" id="tracks">—</div><div class="k">in frame</div></div>
+        <div class="metric"><div class="v" id="total">—</div><div class="k">counted</div></div>
+        <div class="metric"><div class="v" id="temp">—</div><div class="k">stick, °C</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Counts by direction</h2>
+      <div id="lines"><div class="empty">no data</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Objects in frame</h2>
+      <div id="objects"><div class="empty">empty</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Recent crossings</h2>
+      <div class="events" id="events"><div class="empty">nothing yet</div></div>
+    </div>
+  </aside>
+</main>
+
+<footer id="footer"></footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+/* ---------------------------------------------------------------- video
+ *
+ * MJPEG through <img src="/stream.mjpg"> dies silently. When the connection
+ * drops -- a service restart, a board reboot, a Wi-Fi blip -- the browser
+ * leaves the last decoded frame on screen and does NOT try to reconnect: the
+ * src attribute did not change, so as far as it is concerned there is nothing
+ * to do. The stats panel meanwhile keeps updating over its own fetch, and the
+ * page looks entirely alive. That is exactly how it presents: "works, works,
+ * then freezes" -- forever, until the tab is reloaded by hand.
+ *
+ * So we parse the stream ourselves: fetch gives the body as a ReadableStream,
+ * we cut it on multipart boundaries and feed each frame into the <img>. That
+ * makes the arrival of every frame observable, a freeze distinguishable from
+ * normal operation, and a drop curable by reconnecting.
+ */
+const BOUNDARY = '--frameboundary';
+const STALL_WARN_MS = 6000;    // no frame for this long -- warn
+const STALL_RESET_MS = 20000;  // this long -- treat the connection as dead
+
+const video = $('video');
+const banner = $('videoBanner');
+let lastFrameAt = 0;
+let objectUrl = null;
+let abort = null;
+
+function showBanner(text) {
+  if (text) {
+    banner.textContent = text;
+    banner.hidden = false;
+    video.classList.add('stale');
+  } else {
+    banner.hidden = true;
+    video.classList.remove('stale');
+  }
+}
+
+function showFrame(bytes) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+  const previous = objectUrl;
+  video.src = url;
+  objectUrl = url;
+  // the previous frame is already painted, its URL can be freed right away --
+  // otherwise an hour of running leaves tens of thousands of blobs in the tab
+  if (previous) URL.revokeObjectURL(previous);
+  lastFrameAt = performance.now();
+  showBanner(null);
+}
+
+function indexOfDoubleCrlf(buf) {
+  for (let i = 0; i + 3 < buf.length; i++) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+  }
+  return -1;
+}
+
+async function readStream() {
+  abort = new AbortController();
+  const resp = await fetch('/stream.mjpg', { signal: abort.signal, cache: 'no-store' });
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  if (!resp.body) throw new Error('no streaming body');
+  const reader = resp.body.getReader();
+  const text = new TextDecoder('utf-8');
+  let buf = new Uint8Array(0);
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) throw new Error('server closed the stream');
+    const merged = new Uint8Array(buf.length + value.length);
+    merged.set(buf); merged.set(value, buf.length);
+    buf = merged;
+
+    for (;;) {
+      const headEnd = indexOfDoubleCrlf(buf);
+      if (headEnd < 0) break;
+      const header = text.decode(buf.subarray(0, headEnd));
+      const m = /Content-Length:\s*(\d+)/i.exec(header);
+      if (!m) { buf = buf.subarray(headEnd + 4); continue; }
+      const len = +m[1];
+      const start = headEnd + 4;
+      if (buf.length < start + len) break;   // frame not fully read yet
+      showFrame(buf.subarray(start, start + len));
+      buf = buf.subarray(start + len);
+    }
+  }
+}
+
+async function streamLoop() {
+  let backoff = 1000;
+  for (;;) {
+    try {
+      showBanner('connecting to the video stream…');
+      lastFrameAt = performance.now();
+      await readStream();
+    } catch (e) {
+      const why = abort && abort.signal.aborted ? 'stream went silent' : e.message;
+      showBanner(`video unavailable (${why}) — reconnecting in ${backoff / 1000} s`);
+      await new Promise(r => setTimeout(r, backoff));
+      backoff = Math.min(backoff * 2, 15000);
+      continue;
+    }
+    backoff = 1000;
+  }
+}
+
+// Watchdog on the tab side: the connection can stay open while frames stop --
+// that happens when the pipeline on the board stalls, or when TCP hangs
+// without dropping. Silence longer than STALL_RESET_MS is aborted by force so
+// that streamLoop reconnects.
+setInterval(() => {
+  if (document.hidden) return;
+  const silent = performance.now() - lastFrameAt;
+  if (silent > STALL_RESET_MS) {
+    if (abort) abort.abort();
+  } else if (silent > STALL_WARN_MS) {
+    showBanner(`no frames for ${(silent / 1000).toFixed(0)} s — waiting`);
+  }
+}, 1000);
+
+if (window.ReadableStream && window.AbortController) {
+  streamLoop();
+} else {
+  video.src = '/stream.mjpg';   // ancient browser: as before, without recovery
+}
+
+function fmtTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString();
+}
+
+function renderLines(lines) {
+  if (!lines || !lines.length) return '<div class="empty">no lines configured</div>';
+  return lines.map(line => {
+    const dirs = Object.entries(line.by_direction || {});
+    const types = Object.entries(line.by_type || {});
+    const total = dirs.reduce((s, [, v]) => s + v, 0);
+    const dirRows = dirs.length
+      ? dirs.map(([k, v]) => `<tr><td>${k}</td><td class="num">${v}</td></tr>`).join('')
+      : '<tr><td colspan="2" class="empty">no crossings</td></tr>';
+    const typeRows = types
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `<tr><td>${k}</td><td class="num">${v}</td></tr>`).join('');
+    return `<div class="line-block">
+      <div class="line-name">${line.name} <span class="chip">${total}</span></div>
+      <table>${dirRows}</table>
+      ${typeRows ? `<table style="margin-top:6px">${typeRows}</table>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function renderObjects(tracks) {
+  if (!tracks || !tracks.length) return '<div class="empty">empty</div>';
+  return `<table>
+    <tr><th>ID</th><th>type</th><th>colour</th><th style="text-align:right">conf.</th></tr>
+    ${tracks.map(t => `<tr>
+      <td>#${t.id}</td><td>${t.type}</td><td>${t.color}</td>
+      <td class="num">${t.confidence.toFixed(2)}</td></tr>`).join('')}
+  </table>`;
+}
+
+function renderEvents(events) {
+  if (!events || !events.length) return '<div class="empty">nothing yet</div>';
+  return events.map(e => `<div class="event">
+    <div><div>${e.type}, ${e.color}</div><div class="meta">${e.line} → ${e.direction}</div></div>
+    <div class="meta">${fmtTime(e.ts)}</div>
+  </div>`).join('');
+}
+
+let failures = 0;
+async function tick() {
+  try {
+    const r = await fetch('/api/stats', { cache: 'no-store' });
+    const d = await r.json();
+    failures = 0;
+    $('live').classList.remove('stale');
+    $('source').textContent = `${d.source} · ${d.resolution}`;
+    $('fps').textContent = d.fps.toFixed(1);
+    $('tracks').textContent = d.active_tracks;
+    $('total').textContent = d.total;
+    $('temp').textContent = d.stick_temp ? d.stick_temp.toFixed(0) : '—';
+    $('lines').innerHTML = renderLines(d.lines);
+    $('objects').innerHTML = renderObjects(d.tracks);
+    $('events').innerHTML = renderEvents(d.recent);
+    const mins = Math.floor(d.uptime_s / 60);
+    $('footer').textContent =
+      `frames received ${d.frames_in} · delivered to browser ${d.frames_rendered} · ` +
+      `reconnects ${d.reconnects} · viewers ${d.viewers} · up ${mins} min · ` +
+      `memory ${d.rss_mb} MB · buffered ${d.pending} · ` +
+      `dropped: ${d.dropped_backpressure} to backpressure, ${d.render_dropped} while rendering`;
+  } catch (e) {
+    if (++failures > 2) $('live').classList.add('stale');
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
