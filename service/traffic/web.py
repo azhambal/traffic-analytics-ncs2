@@ -80,6 +80,36 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404, "Not found")
 
+    def do_POST(self):  # noqa: N802
+        """Operator commands: recalibrate and name the directions.
+
+        The body is read by Content-Length and with a cap: without one, any
+        request that never ends the stream would wedge the handler, and there
+        are only as many of those on the board as ThreadingHTTPServer manages
+        to create.
+        """
+        route = self.path.split("?")[0]
+        if not route.startswith("/api/"):
+            self.send_error(404, "Not found")
+            return
+        handler = getattr(self.server, "command_handler", None)
+        if handler is None:
+            self.send_error(503, "Commands disabled")
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 8192)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("expected a JSON object")
+        except (ValueError, OSError) as exc:
+            self._serve_json({"ok": False, "error": f"request body: {exc}"})
+            return
+        try:
+            self._serve_json(handler(route[len("/api/"):], payload))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("command %s failed", route)
+            self._serve_json({"ok": False, "error": str(exc)})
+
     def _serve_file(self, path: Path, content_type: str):
         try:
             body = path.read_bytes()
@@ -136,13 +166,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class WebServer:
-    def __init__(self, cfg: dict, stream: StreamBuffer, stats_provider):
+    def __init__(self, cfg: dict, stream: StreamBuffer, stats_provider,
+                 on_command=None):
         self.host = cfg.get("host", "0.0.0.0")
         self.port = int(cfg.get("port", 8080))
         self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)
         self.httpd.daemon_threads = True
         self.httpd.stream = stream
         self.httpd.stats_provider = stats_provider
+        self.httpd.command_handler = on_command
         self._thread: threading.Thread | None = None
 
     def start(self):

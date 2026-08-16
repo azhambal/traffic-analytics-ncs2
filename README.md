@@ -7,7 +7,10 @@ vehicle counts by direction and class.
 
 Status: **running.** The service pulls a public NYSDOT highway camera, detects
 and classifies vehicles on the stick, tracks them between frames and counts
-virtual line crossings.
+virtual line crossings. The camera is a PTZ that its operators re-aim without
+warning, so the service works the road geometry out from the picture itself,
+notices when the camera moves, and rebuilds the markup afterwards — none of the
+counting lines are placed by hand.
 
 - Architecture and the reasoning behind it: [docs/DESIGN.md](docs/DESIGN.md)
 - How the video source was chosen and measured: [docs/SOURCES.md](docs/SOURCES.md)
@@ -75,6 +78,9 @@ To run the analytics service, see [service/README.md](service/README.md).
 | `scripts/analyze_clip.py` | run a clip through the detector, appraise a video source |
 | `scripts/load_myriad.py` | steady inference load for power tests |
 | `scripts/power_test.sh` | isolate the source of voltage drops |
+| `scripts/calibrate_preview.py` | show what auto-calibration makes of the current picture |
+| `scripts/tune_roi.py` | measure detector and tracker thresholds for ROI operation |
+| `scripts/probe.py` | pulse of the running service: buffer, frames, memory |
 
 Models are not stored in this repository. Prebuilt FP16 Open Model Zoo models are
 downloaded directly:
@@ -216,10 +222,11 @@ bash scripts/power_test.sh       # full load isolation, ~6 minutes
 ## Repository layout
 
 ```
-config/     systemd and sysctl drop-ins for SD-card wear
-docs/       design document and video source appraisal
-scripts/    device checks, benchmarks, power tests
-service/    the traffic analytics service itself
+config/         systemd and sysctl drop-ins for SD-card wear
+docs/           design document and video source appraisal
+scripts/        device checks, benchmarks, power tests, calibration tools
+service/        the traffic analytics service itself
+service/tests/  scene analysis, PTZ and whole-pipeline tests (no stick needed)
 ```
 
 ## Licence

@@ -87,7 +87,7 @@ class Detector:
 
         # reordering
         self._lock = threading.Condition()
-        self._pending: dict[int, tuple[Frame, list[Detection]]] = {}
+        self._pending: dict[int, tuple[Frame, int, list[Detection]]] = {}
         self._next_seq: int | None = None
         self._closed = False
         self.dropped_out_of_order = 0
@@ -100,7 +100,8 @@ class Detector:
         # minute of lag eats all the memory.
         self.max_pending = int(cfg.get("max_pending", self.nreq * 3))
 
-    def _on_done(self, request, frame: Frame):
+    def _on_done(self, request, userdata):
+        frame, band, roi = userdata
         try:
             # An SSD output is always 200 rows, of which a handful matter.
             # Walking them in Python every frame is expensive: 3000 iterations
@@ -108,10 +109,18 @@ class Detector:
             # and parse only what survives.
             raw = request.get_output_tensor(0).data[0][0]
             rows = raw[raw[:, 2] >= self.threshold]
-            scale = np.array([self.frame_w, self.frame_h,
-                              self.frame_w, self.frame_h])
-            boxes = (rows[:, 3:7] * scale).astype(np.int32)
-            np.clip(boxes, 0, scale.astype(np.int32), out=boxes)
+            # The network returns fractions of its own input, and that input
+            # is an ROI crop. So the boxes have to be scaled back up to the
+            # crop size and shifted by its origin: further down the pipeline
+            # everything lives in full-frame coordinates, and neither the
+            # tracker nor the lines need to know an ROI ever existed.
+            rx1, ry1, rx2, ry2 = roi
+            scale = np.array([rx2 - rx1, ry2 - ry1, rx2 - rx1, ry2 - ry1])
+            offset = np.array([rx1, ry1, rx1, ry1])
+            boxes = (rows[:, 3:7] * scale + offset).astype(np.int32)
+            np.clip(boxes, [0, 0, 0, 0],
+                    [self.frame_w, self.frame_h, self.frame_w, self.frame_h],
+                    out=boxes)
             dets = [
                 Detection(int(b[0]), int(b[1]), int(b[2]), int(b[3]), float(c))
                 for b, c in zip(boxes, rows[:, 2])
@@ -121,14 +130,28 @@ class Detector:
             dets = []
 
         with self._lock:
-            self._pending[frame.seq] = (frame, dets)
+            self._pending[frame.seq] = (frame, band, dets)
             self._lock.notify_all()
 
-    def submit(self, frame: Frame):
-        blob = to_blob(frame.image, self.net_w, self.net_h)
+    def submit(self, frame: Frame, band: int = 0,
+               roi: tuple[int, int, int, int] | None = None):
+        """Hand a frame to the stick. roi=None means the whole frame.
+
+        The crop has to be contiguous in memory: a numpy slice is not, and
+        blobFromImage on a non-contiguous array either copies it itself or
+        crashes -- depending on the OpenCV build. A copy of the crop costs
+        tens of kilobytes, which is cheaper than either outcome.
+        """
+        if roi is None:
+            roi = (0, 0, self.frame_w, self.frame_h)
+        x1, y1, x2, y2 = roi
+        image = frame.image
+        if (x1, y1, x2, y2) != (0, 0, self.frame_w, self.frame_h):
+            image = np.ascontiguousarray(image[y1:y2, x1:x2])
+        blob = to_blob(image, self.net_w, self.net_h)
         if self._next_seq is None:
             self._next_seq = frame.seq
-        self.queue.start_async({0: blob}, userdata=frame)
+        self.queue.start_async({0: blob}, userdata=(frame, band, roi))
 
     def _drop_stale(self):
         """Throw away the backlog, keeping only the freshest frames.
@@ -145,7 +168,7 @@ class Detector:
         self._next_seq = min(self._pending)
 
     def results(self):
-        """Yields (frame, detections) in strictly increasing frame order."""
+        """Yields (frame, band, detections) in strictly increasing frame order."""
         while True:
             with self._lock:
                 while not self._closed:

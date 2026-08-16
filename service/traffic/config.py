@@ -48,6 +48,14 @@ class Config:
     def web(self) -> dict[str, Any]:
         return self.section("web")
 
+    @property
+    def calibration(self) -> dict[str, Any]:
+        return self.section("calibration")
+
+    @property
+    def ptz(self) -> dict[str, Any]:
+        return self.section("ptz")
+
 
 def load(path: str | Path) -> Config:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))

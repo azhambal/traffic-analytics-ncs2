@@ -15,6 +15,11 @@ clip.mp4
 detected.jpg
 annotated.jpg
 frame_annotated.jpg
+calibration-preview.png
+tune-roi.png
+
+# Calibration state: derived from the picture at runtime, not versioned
+calibration.json
 
 # Local overrides and secrets
 config.local.json

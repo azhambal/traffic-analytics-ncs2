@@ -7,22 +7,33 @@ Stages 1–3 of [docs/DESIGN.md](../docs/DESIGN.md) are implemented: ingest,
 detection, tracking, counting, classes. Speed (stage 4) and external export are
 not built yet.
 
+The counting geometry is **not** configured by hand. The camera is a PTZ and
+its operators re-aim it without warning, so the service works out where the
+road is from the picture itself, notices when the camera moves, and rebuilds
+the markup afterwards — see [Geometry that looks after
+itself](#geometry-that-looks-after-itself).
+
 ## Where to look
 
 ```
 http://<pi-address>:8080/
 ```
 
-The page shows video with boxes and labels, counters by direction and type, a
-list of objects in the frame and a feed of recent crossings. It refreshes once a
-second.
+The page shows video with boxes and labels, the detection crops, the current
+geometry and its state, counters by direction and type, a list of objects in
+the frame and a feed of recent crossings. It refreshes once a second.
 
-| Route | What it serves |
-|---|---|
-| `/` | the page with video and statistics |
-| `/stream.mjpg` | MJPEG stream of the annotated video |
-| `/api/stats` | JSON: counters, objects, pipeline state |
-| `/healthz` | liveness check |
+| Route | Method | What it serves |
+|---|---|---|
+| `/` | GET | the page with video and statistics |
+| `/stream.mjpg` | GET | MJPEG stream of the annotated video |
+| `/api/stats` | GET | JSON: counters, objects, pipeline and geometry state |
+| `/healthz` | GET | liveness check |
+| `/api/recalibrate` | POST | rebuild the markup from scratch (~1 min without counting) |
+| `/api/directions` | POST | name a band's directions: `{"band": 0, "positive": "east"}` |
+
+The two POST routes are what the operator's buttons in the page call. They
+return `{"ok": true}` or `{"ok": false, "error": "..."}`.
 
 ## Installing
 
@@ -65,15 +76,35 @@ Measured on a live stream, 512×288 @ 15 fps:
 | Stick temperature | 60–64 °C |
 | Frame loss | ~3% in buffer-overload bursts |
 
+These were measured with hand-placed lines and the detector looking at the full
+frame, before bands and crops arrived. The per-band numbers that *are* measured
+for the crop path are in the `config.json` comments and reproducible with
+`scripts/tune_roi.py`: on-road median confidence 0.84–0.86 inside a crop against
+0.72–0.77 on the full frame, and 1.31× as many detections on the near band. The
+end-to-end rate is unchanged, because one crop still goes to the stick per
+frame — what changes is that each band is now sampled at 8-9 fps rather than
+both at 15.
+
 ## How it is built
 
 ```
-ffmpeg (hardware H.264) -> NCS2 (async, 2 streams) -> reordering buffer
-                                                              |
-                                      tracker -> counting -> classes
-                                                              |
-                                      single-frame slot -> rendering -> MJPEG
+ffmpeg (hardware H.264) -> PTZ watch -> band crop (one per frame, in turn)
+                                                |
+                                     NCS2 (async, 2 streams)
+                                                |
+                                        reordering buffer
+                                                |
+                        per-band tracker -> counting -> classes
+                                                |
+                        single-frame slot -> rendering -> MJPEG
+
+optical flow (background thread) -> calibrator -> geometry
 ```
+
+Each carriageway ("band") is a crop with its own tracker. Only one crop goes to
+the stick per frame, the bands taking turns: two crops per frame would halve
+throughput from 17.7 to 9 fps, whereas 8-9 fps per band is more than enough for
+a vehicle to cross a line.
 
 Two places deliberately break the flow instead of letting it accumulate: the
 reordering buffer with a ceiling, and the single-frame slot in front of the
@@ -84,27 +115,131 @@ this has already been demonstrated in practice.
 | File | Responsible for |
 |---|---|
 | `traffic/source.py` | ingest through ffmpeg, reconnect with backoff |
-| `traffic/detector.py` | detection and classification, frame order recovery |
+| `traffic/detector.py` | detection and classification, ROI crops, frame order recovery |
 | `traffic/tracker.py` | associating detections between frames |
-| `traffic/counter.py` | line crossings with direction |
-| `traffic/render.py` | boxes, labels, HUD |
-| `traffic/web.py` | HTTP, MJPEG, JSON |
-| `traffic/app.py` | pipeline assembly, main loop |
+| `traffic/counter.py` | line crossings with direction, counting epochs |
+| `traffic/calibration.py` | working out the road, the bands and the lines from the picture |
+| `traffic/ptz.py` | noticing that the camera has moved, and whether a shift will do |
+| `traffic/render.py` | boxes, labels, crops, HUD |
+| `traffic/web.py` | HTTP, MJPEG, JSON, operator commands |
+| `traffic/app.py` | pipeline assembly, main loop, geometry state machine |
+
+## Geometry that looks after itself
+
+Hand-placed counting lines were the single largest source of wrong numbers on
+this camera — see the "camera moved" post-mortem below, where 72% of one line's
+counts turned out to be fabricated. Lines are now derived from the picture and
+maintained automatically.
+
+The service is always in one of three states, shown as a chip in the page
+header and in the `calibration.state` field of `/api/stats`:
+
+| State | Meaning | Counting |
+|---|---|---|
+| `counting` | geometry is known and valid | yes |
+| `calibrating` | accumulating motion, working the scene out | no |
+| `camera moving` | the camera is being driven | no, tracks cleared |
+
+**Finding the road.** The vanishing point comes from Hough lines: on a highway
+the asphalt edges, the barrier and the markings all converge on it, and the
+median over pairwise intersections shrugs off the fence and the lampposts. The
+carriageways are separated by *direction of travel*, not by shape — towards the
+horizon they merge into one blob, and connected components will not split them
+(one component of 39 thousand pixels spanned both roads), whereas clustering
+the motion vectors gave two clusters 158° apart. The vectors come from sparse
+optical flow on a background thread, so no stick and no detections are needed.
+
+The vanishing point also does the distance cutoff for free: for a point on the
+road plane apparent size is proportional to `(y - y_vanishing)`, so "smaller
+than a third of a near vehicle" is just a threshold on the frame row.
+
+**While it calibrates** (about 90 s) the service does not sit blind: a rough
+corridor from the straight lines alone narrows the crop immediately. It carries
+no line — a direction cannot be derived from one frame, and a line without a
+direction produces the appearance of a number rather than a number.
+
+**When the camera moves** a 64x36 thumbnail correlated against a slowly-decaying
+reference notices it within three frames, at hundredths of a millisecond per
+frame. Two outcomes are told apart because they cost very differently:
+
+- a **pure pan** — same picture, displaced: the geometry is shifted by the same
+  vector and counting resumes seconds later;
+- a **re-aim or zoom** — a full recalibration, about a minute and a half.
+
+The reference decays slowly on purpose, so that sunrise, rain and headlights do
+not read as a camera move; what distinguishes a real move is that it is abrupt.
+The test suite checks exactly this (a 60% dimming must produce no events).
+
+**Counting is not lost across a move.** The running total carries on, but the
+counter records an *epoch* boundary with its reason, because numbers taken
+before and after a re-aim are two samples of two different stretches of road.
+Epochs are in `/api/stats` under `epochs`.
+
+**The calibration file** (`calibration.file`) survives a restart, which matters:
+recompiling the model for the stick costs 14 s and a fresh calibration another
+90 s. If the viewpoint has not changed the old geometry is still right, and if
+it has, the PTZ watch will notice.
+
+**What still needs a human.** No compass can be derived from a picture, so the
+automation only knows "toward camera" and "away from camera". Pressing *label*
+on a band and typing "east" once is all it takes; the label travels with the
+calibration from then on.
+
+To see what the calibration would decide without touching the running service,
+use `scripts/calibrate_preview.py`.
+
+### Known fragility: `still_shift_px` sits on the noise floor
+
+Deciding that the camera has *stopped* is done by phase correlation between
+consecutive frames: vehicles do not produce a global shift, camera movement
+does. The threshold is `ptz.still_shift_px`, 0.4 px by default, and
+`ptz.still_seconds` (3 s) requires an uninterrupted run below it.
+
+Measured on 200 consecutive frames of this source on 2026-08-16, camera
+demonstrably static:
+
+| Frame-to-frame global shift | Value |
+|---|---|
+| median | 0.372 px |
+| p90 | 0.550 px |
+| max | 0.752 px |
+| pairs below the 0.4 threshold | 59% |
+| longest uninterrupted run below it | 64 frames |
+
+The traffic-induced noise floor is therefore level with the threshold, and a
+single frame above it resets the timer. On busy traffic the settle can take a
+long time or not arrive at all, which leaves the service in `camera moving` —
+counting stopped — until traffic thins. This reproduces identically on the
+board's OpenCV 4.5.1 and on a desktop 5.0.0, so it is a property of the footage
+rather than of the build.
+
+It shows up in the tests as `test_ptz.py` case 3 and `test_pipeline.py` step 3
+failing to observe a settle. The numbers above are the thing to look at before
+concluding the code is broken; the honest fix is to raise `still_shift_px`
+above the measured p90 (or to lower `still_seconds`), which is a tuning decision
+that wants a second measurement at a quiet hour before it is made.
 
 ## Configuration
 
 Everything lives in `config.json`. The knobs touched most often:
 
-- `counting.lines` — line positions as fractions of the frame (0..1). **Each line
-  must lie entirely inside one carriageway.** The concrete barrier at this camera
-  runs roughly through (0.08, 0.92) → (0.55, 0.56), and a line crossing it starts
-  counting the opposing flow as its own direction. There is a second requirement
-  that is easy to miss: put the line where the detector actually sees vehicles.
-  On the far carriageway, tracks thin out fourfold further down the road
-  (310 tracks on x 0.16–0.28 against 72 on x 0.34–0.46), so a line placed too
-  deep counts almost nothing.
-- `detector.threshold` — confidence threshold. 0.3 yields more detections on small
-  distant objects at the cost of false positives.
+- `calibration.enabled` — leave it `true`. Turning it off falls back to the
+  hand-placed `counting.lines`, which is only useful for a fixed camera.
+- `calibration.near_size_fraction` — the distance cutoff, "do not look where a
+  vehicle is smaller than this fraction of a near one". 0.35 by default.
+- `calibration.sample_seconds` / `min_vectors` — how much motion to gather before
+  solving. Lower them on a quiet road, or the service waits for traffic that
+  never comes.
+- `ptz.move_similarity` / `steady_gate` — how readily a camera move is declared,
+  and how strictly the "before the move" frame is held. `steady_gate` is stricter
+  on purpose: see the note in `config.json`.
+- `detector.threshold` — confidence threshold. Raised from 0.3 to 0.4 when crops
+  arrived: inside a crop a vehicle is 2-3× larger at the network input and the
+  median on-road confidence rises from 0.72–0.77 to 0.84–0.86, so the old value
+  became too permissive. Measure with `scripts/tune_roi.py` rather than guessing.
+- `tracker.distance_gate` — raised from 1.2 to 1.6 for the same reason: bands take
+  turns, so each sees 8-9 fps instead of 17 and a vehicle travels twice as far
+  between frames (median displacement 0.21 box widths at 15 fps against 0.42 at 8).
 - `classifier.min_box_px` — the box size below which type recognition is not
   attempted. At 24 px most near-lane vehicles get classified, but quality on small
   crops drops.
@@ -122,6 +257,41 @@ Everything lives in `config.json`. The knobs touched most often:
   normal size is about 205 MB.
 
 After editing: `sudo systemctl restart traffic-analytics`.
+
+## Tests
+
+```bash
+cd service
+python3 tests/test_calibration.py    # scene analysis on recorded frames
+python3 tests/test_ptz.py            # pan, re-aim and dusk
+python3 tests/test_pipeline.py       # the whole pipeline, stick and ffmpeg stubbed
+```
+
+Each prints its checks and exits non-zero if any failed. None of them needs the
+NCS2: `test_pipeline.py` stubs `openvino` and replaces the detector with
+background subtraction that returns boxes in the same normalised coordinates as
+the SSD, which is what makes the crop→frame coordinate conversion, the band
+routing and the PTZ state machine testable at all. `test_calibration.py` and
+`test_ptz.py` need only OpenCV.
+
+Frames are pulled from the live source on the first run and cached (hundreds of
+megabytes, so they are not in the repository). The cache location defaults to
+`/tmp/traffic-test-frames`; on the Pi, whose `/tmp` is a 64 MB tmpfs, point
+`TRAFFIC_TEST_CACHE` somewhere on disk:
+
+```bash
+TRAFFIC_TEST_CACHE=~/ncs2/test-cache python3 tests/test_calibration.py
+```
+
+A camera move cannot be ordered up on a live source, so it is simulated on the
+recorded frames: a pan by an affine shift, a re-aim by a zoomed crop, dusk by a
+progressive dimming. The dusk case is the one that matters most — if slow
+lighting drift read as a camera move, the service would recalibrate every
+evening.
+
+Both `test_calibration.py` and `test_pipeline.py` also write an annotated PNG
+into the cache directory; checking the geometry by eye is faster than reading
+the numbers.
 
 ## What is known about quality
 
@@ -425,9 +595,16 @@ Two lessons went into the configuration:
 - the `p1`→`p2` orientation sets the sign in `counter._side`, so recalibration must preserve
   it or the direction labels swap.
 
-An obvious follow-up, not yet implemented: have the watchdog notice that one line keeps
-counting while another has been silent for many minutes. That is exactly the signature of
-this failure, and it had to be spotted by hand.
+**Resolved.** Re-measuring the lines by hand after every move was never going to hold, so the
+geometry now derives itself from the picture and the service watches for the camera moving —
+see [Geometry that looks after itself](#geometry-that-looks-after-itself). Both failure modes
+above are structurally gone: a line is placed inside a band worked out from actual traffic,
+so it cannot straddle the barrier, and the `p1`→`p2` orientation is now produced by
+construction rather than preserved by hand (`calibration._finish_band`).
+
+Worth keeping in mind that this trades a silent failure for a visible one: the service now
+stops counting while it recalibrates, and a gap in the numbers is the honest signal that
+something happened. The epoch record in `/api/stats` says when and why.
 
 ## On power
 

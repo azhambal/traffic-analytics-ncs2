@@ -24,6 +24,7 @@ FONT_CANDIDATES = (
 COLOR_BOX = (80, 220, 80)
 COLOR_BOX_NEW = (120, 190, 255)
 COLOR_LINE = (60, 90, 255)
+COLOR_ROI = (170, 170, 90)
 COLOR_HUD_BG = (28, 28, 30)
 
 
@@ -92,6 +93,7 @@ class Overlay:
     """
     boxes: tuple          # (x1, y1, x2, y2, label or None)
     lines: tuple          # (x1, y1, x2, y2, label)
+    rois: tuple           # (x1, y1, x2, y2, band name)
     hud: str
 
 
@@ -102,7 +104,8 @@ class Renderer:
         self.text = TextCache(12)
         self.text_small = TextCache(11)
 
-    def snapshot(self, tracks: list[Track], stats: dict) -> Overlay:
+    def snapshot(self, tracks: list[Track], stats: dict,
+                 rois: tuple = ()) -> Overlay:
         """A cheap snapshot. Called on the pipeline thread."""
         boxes = tuple(
             (t.det.x1, t.det.y1, t.det.x2, t.det.y2,
@@ -111,22 +114,33 @@ class Renderer:
         )
         lines = tuple(
             (int(p1[0]), int(p1[1]), int(p2[0]), int(p2[1]),
-             f"{line.name}: {sum(self.counter.totals[line.name].values())}")
+             f"{line.name}: {sum(self.counter.totals.get(line.name, {}).values())}")
             for line, (p1, p2) in ((ln, self.counter.pixel_line(ln))
                                    for ln in self.counter.lines)
         )
+        state = stats.get("state", "")
         hud = (f"{stats['fps']:.1f} FPS   "
                f"tracks: {stats['active_tracks']}   "
                f"counted: {stats['total']}   "
-               f"stick: {stats['stick_temp']:.0f}C")
-        return Overlay(boxes=boxes, lines=lines, hud=hud)
+               f"stick: {stats['stick_temp']:.0f}C"
+               + (f"   [{state}]" if state and state != "counting" else ""))
+        return Overlay(boxes=boxes, lines=lines, rois=tuple(rois), hud=hud)
 
     def draw(self, image: np.ndarray, overlay: Overlay) -> np.ndarray:
         canvas = image.copy()
+        self._draw_rois(canvas, overlay.rois)
         self._draw_lines(canvas, overlay.lines)
         self._draw_tracks(canvas, overlay.boxes)
         self._draw_hud(canvas, overlay.hud)
         return canvas
+
+    def _draw_rois(self, canvas, rois):
+        """The detection zone. Seeing it matters more than it sounds: almost
+        everything that looks like "the detector cannot see that vehicle" in
+        fact means the vehicle is outside the crop."""
+        for x1, y1, x2, y2, name in rois:
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), COLOR_ROI, 1)
+            self.text_small.draw(canvas, name, x1 + 3, y1 + 2, COLOR_ROI)
 
     def _draw_lines(self, canvas, lines):
         for x1, y1, x2, y2, label in lines:

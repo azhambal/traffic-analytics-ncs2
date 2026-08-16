@@ -90,6 +90,24 @@
   }
   footer { color: var(--muted); font-size: 12px; padding: 0 20px 20px; }
   .empty { color: var(--muted); font-size: 13px; }
+  .chip.warn { color: var(--warn); }
+  .chip.stop { color: var(--stop); }
+  button {
+    font: inherit; font-size: 12px; color: var(--text); cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 7px; padding: 5px 10px;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; border-color: var(--line); }
+  .band + .band { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .band-name { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+  .band .meta { color: var(--muted); font-size: 12px; }
+  .bar {
+    height: 4px; border-radius: 3px; background: var(--panel-2);
+    margin-top: 8px; overflow: hidden;
+  }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -112,6 +130,15 @@
         <div class="metric"><div class="v" id="tracks">—</div><div class="k">in frame</div></div>
         <div class="metric"><div class="v" id="total">—</div><div class="k">counted</div></div>
         <div class="metric"><div class="v" id="temp">—</div><div class="k">stick, °C</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Geometry <span class="chip" id="calState">—</span></h2>
+      <div id="calibration"><div class="empty">no data</div></div>
+      <div class="row">
+        <button id="recal">Recalibrate</button>
+        <span class="meta" id="calNote"></span>
       </div>
     </div>
 
@@ -303,6 +330,83 @@ function renderEvents(events) {
   </div>`).join('');
 }
 
+/* ------------------------------------------------------------- geometry
+ *
+ * The camera is a PTZ: it gets re-aimed without warning, and the markup
+ * rebuilds itself. What the operator needs from here is two things -- to see
+ * which state the service is in (counting, calibrating, or waiting while the
+ * camera is driven), and to label the directions: "toward camera" and "away
+ * from camera" the automation derives from the picture, but "west" and "east"
+ * it does not.
+ */
+const STATE_CHIP = {
+  'counting': '',
+  'calibrating': 'warn',
+  'camera moving': 'stop',
+};
+
+async function post(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  return r.json();
+}
+
+function renderCalibration(c) {
+  if (!c) return '<div class="empty">no data</div>';
+  const state = $('calState');
+  state.textContent = c.state + (c.state === 'counting' ? '' : ` · ${c.state_seconds} s`);
+  state.className = 'chip ' + (STATE_CHIP[c.state] || '');
+
+  let head = '';
+  if (c.progress) {
+    const p = Math.min(100, Math.round(100 * Math.max(
+      c.progress.seconds / c.progress.need_seconds,
+      c.progress.vectors / c.progress.need_vectors)));
+    head = `<div class="meta">accumulated ${c.progress.vectors} vectors
+      in ${c.progress.seconds} s of ${c.progress.need_seconds}</div>
+      <div class="bar"><i style="width:${p}%"></i></div>`;
+  }
+
+  const bands = (c.bands || []).map((b, i) => {
+    const dir = b.line
+      ? `<div class="meta">${b.positive} ↔ ${b.negative}
+           <button data-band="${i}" class="rename">label</button></div>`
+      : '<div class="meta">no line — this band is not being counted</div>';
+    const roi = b.roi.map(v => Math.round(v)).join(', ');
+    return `<div class="band">
+      <div class="band-name">${b.name}</div>
+      ${dir}
+      <div class="meta">crop ${roi} · flow ${b.toward_camera ? 'toward camera' : 'away from camera'}</div>
+    </div>`;
+  }).join('') || '<div class="empty">no bands yet</div>';
+
+  $('calNote').textContent = c.source
+    ? `source: ${c.source} · recalibrations ${c.recalibrations} · shifts ${c.shifts}`
+    : '';
+  return head + bands;
+}
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button');
+  if (!btn) return;
+  if (btn.id === 'recal') {
+    if (!confirm('Rebuild the markup from scratch? Counting will stop for about a minute.')) return;
+    btn.disabled = true;
+    const r = await post('/api/recalibrate', {});
+    if (!r.ok) alert('Failed: ' + r.error);
+    setTimeout(() => { btn.disabled = false; }, 2000);
+  }
+  if (btn.classList.contains('rename')) {
+    const positive = prompt('What is this direction called? For example "east".');
+    if (!positive) return;
+    const r = await post('/api/directions', { band: +btn.dataset.band, positive });
+    if (!r.ok) alert('Failed: ' + r.error);
+  }
+});
+
 let failures = 0;
 async function tick() {
   try {
@@ -315,6 +419,7 @@ async function tick() {
     $('tracks').textContent = d.active_tracks;
     $('total').textContent = d.total;
     $('temp').textContent = d.stick_temp ? d.stick_temp.toFixed(0) : '—';
+    $('calibration').innerHTML = renderCalibration(d.calibration);
     $('lines').innerHTML = renderLines(d.lines);
     $('objects').innerHTML = renderObjects(d.tracks);
     $('events').innerHTML = renderEvents(d.recent);

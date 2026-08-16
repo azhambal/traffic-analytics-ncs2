@@ -46,7 +46,7 @@ class CrossingEvent:
 
 class LineCounter:
     def __init__(self, lines: list[LineConfig], width: int, height: int,
-                 history: int = 40):
+                 history: int = 40, epochs: int = 20):
         self.lines = lines
         self.width, self.height = width, height
         self.totals: dict[str, Counter] = {
@@ -55,12 +55,43 @@ class LineCounter:
             line.name: Counter() for line in lines}
         self.events: deque[CrossingEvent] = deque(maxlen=history)
         self.total_count = 0
+        # Every time the camera is re-aimed a new viewpoint begins, and the
+        # numbers before and after are two different samples from two
+        # different stretches of road. The running total carries on, but the
+        # boundary stays visible -- otherwise a daily chart is silently
+        # stitched together out of incomparable pieces.
+        self.epochs: deque[dict] = deque(maxlen=epochs)
+        self.started = time.time()
+
+    def reconfigure(self, lines: list[LineConfig], reason: str):
+        """Accept new geometry without losing what has already been counted."""
+        self.epochs.appendleft({
+            "ts": time.time(),
+            "reason": reason,
+            "since": self.started,
+            "total_before": self.total_count,
+            "lines": {name: dict(c) for name, c in self.totals.items() if c},
+        })
+        self.lines = lines
+        self.totals = {line.name: Counter() for line in lines}
+        self.by_type = {line.name: Counter() for line in lines}
+        self.started = time.time()
 
     def pixel_line(self, line: LineConfig):
         return ((line.p1[0] * self.width, line.p1[1] * self.height),
                 (line.p2[0] * self.width, line.p2[1] * self.height))
 
-    def update(self, tracks: list[Track]) -> list[CrossingEvent]:
+    def update(self, tracks: list[Track],
+               lines: list[LineConfig] | None = None) -> list[CrossingEvent]:
+        """Crossings. lines selects a subset: each band has its own.
+
+        Tracks on one carriageway must not be tested against the line of the
+        neighbouring one. Band masks usually do not overlap, but "usually" is
+        not enough here: towards the horizon the carriageways merge, and a
+        single stray detection in the wrong band would produce a count that
+        never happened.
+        """
+        lines = self.lines if lines is None else lines
         fresh: list[CrossingEvent] = []
         for track in tracks:
             if track.prev_point is None or not track.confirmed:
@@ -71,7 +102,7 @@ class LineCounter:
                      + (point[1] - track.prev_point[1]) ** 2) ** 0.5
             if moved < MIN_DISPLACEMENT_PX:
                 continue
-            for line in self.lines:
+            for line in lines:
                 if line.name in track.counted_lines:
                     continue
                 p1, p2 = self.pixel_line(line)
@@ -96,8 +127,13 @@ class LineCounter:
                     y=point[1],
                 )
                 track.counted_lines.add(line.name)
-                self.totals[line.name][direction] += 1
-                self.by_type[line.name][event.vehicle_type] += 1
+                # setdefault rather than direct indexing: recalibration swaps
+                # the set of lines from another thread, and a crossing can
+                # easily land in the instant between self.lines being replaced
+                # and the dictionaries being replaced. A missing key would
+                # bring down the whole main loop.
+                self.totals.setdefault(line.name, Counter())[direction] += 1
+                self.by_type.setdefault(line.name, Counter())[event.vehicle_type] += 1
                 self.total_count += 1
                 self.events.appendleft(event)
                 fresh.append(event)
@@ -106,11 +142,17 @@ class LineCounter:
     def snapshot(self) -> dict:
         return {
             "total": self.total_count,
+            "epoch_started": self.started,
+            "epochs": [
+                {"ts": e["ts"], "reason": e["reason"],
+                 "total_before": e["total_before"], "lines": e["lines"]}
+                for e in list(self.epochs)[:5]
+            ],
             "lines": [
                 {
                     "name": line.name,
-                    "by_direction": dict(self.totals[line.name]),
-                    "by_type": dict(self.by_type[line.name]),
+                    "by_direction": dict(self.totals.get(line.name, ())),
+                    "by_type": dict(self.by_type.get(line.name, ())),
                 }
                 for line in self.lines
             ],

@@ -6,14 +6,14 @@
     "height": 288,
     "reconnect_min_s": 2,
     "reconnect_max_s": 60,
-    "read_timeout_s": 15,
-    "frame_timeout_s": 30
+    "read_timeout_s": 15
   },
   "detector": {
+    "_comment": "Threshold raised from 0.3 to 0.4 when switching to crops. Measured on the board on 15 August: in a crop with the input's proportions the median confidence on the road is 0.84-0.86 against 0.72-0.77 on the full frame -- the objects are larger and the model is more confident about them. Below 0.3 sits mostly rubbish: past a threshold of 0.1 there are 7.6 off-road detections per frame, past 0.3 already 2.3, and the decline is gentle after that (those are real vehicles beyond the distance cutoff). Between 0.3 and 0.4 about 6% of on-road detections are lost, but a vehicle is tracked for ~20 consecutive frames and this does not affect the count, whereas a false hit right at the line adds a spurious unit immediately.",
     "model": "/home/me/ncs2/models/vehicle-detection-0201/FP16/vehicle-detection-0201.xml",
     "device": "MYRIAD",
     "streams": 2,
-    "threshold": 0.3,
+    "threshold": 0.4,
     "max_pending": 24
   },
   "classifier": {
@@ -24,14 +24,43 @@
     "max_votes": 3
   },
   "tracker": {
+    "_comment": "distance_gate raised from 1.2 to 1.6: the bands are taken in turn, each gets 8-9 frames per second instead of 17, and a vehicle travels twice as far between frames. Measured on the board on 15 August, displacement in fractions of the box width: at 15 fps the median is 0.21, p90 0.30; at 8 fps the median is 0.42, p90 0.64. The gate is needed precisely for a new track whose velocity is not yet estimated and whose prediction is zero -- that is, for the full displacement, not the remainder after prediction. 1.6 covers p90 with a 2.5x margin. Higher is not taken: a gate wider than 2 starts to link neighbouring vehicles together in a dense row. The p99 tail of 2.3-2.9 is disregarded, that is track substitution rather than motion.",
     "iou_threshold": 0.2,
-    "distance_gate": 1.2,
+    "distance_gate": 1.6,
     "size_ratio_limit": 2.5,
     "max_misses": 8,
     "min_hits": 3
   },
+  "calibration": {
+    "_comment": "The camera is a PTZ and gets re-aimed without warning, so the geometry is derived from the picture rather than set here. Bands are separated by direction of motion: connected components will not do, since towards the horizon the carriageways merge into a single blob. The distance cutoff near_size_fraction=0.35 means 'do not look where a vehicle is smaller than a third of a near one': apparent size is proportional to (y - y_vanishing), so a size threshold turns into a threshold on the frame row. line_position=0.5 puts the line in the middle of the useful part of the band -- vehicles are larger closer to the camera, but right at the frame edge a track cannot appear on both sides of the line and there will be no crossing. min_pair_interval_s limits the optical flow rate: a pair costs about 60 ms on the board while frames arrive every 67 ms, and without a limiter the analysis would take a whole core for the entire minute and a half and take it away from the pipeline. Six pairs per second is enough: in the measurement the analysis converged on 444 pairs.",
+    "enabled": true,
+    "file": "/home/me/ncs2/calibration.json",
+    "sample_seconds": 90,
+    "min_seconds": 30,
+    "min_vectors": 2500,
+    "max_features": 250,
+    "max_bands": 2,
+    "min_separation_deg": 60,
+    "motion_threshold": 18,
+    "motion_fraction": 0.02,
+    "near_size_fraction": 0.35,
+    "line_position": 0.5,
+    "line_inset": 4,
+    "min_pair_interval_s": 0.15
+  },
+  "ptz": {
+    "_comment": "A camera move is caught by the normalised correlation of a 64x36 thumbnail against a reference -- hundredths of a millisecond per frame. The reference is slowly pulled towards the current frame, otherwise sunrise and rain drag the correlation down just as badly as a move does; a move differs from them in being abrupt. steady_gate is stricter than move_similarity on purpose: the 'before the move' frame has to be remembered before the pan accelerates, otherwise phaseCorrelate compares one moving frame against another and underestimates the shift (on a 40 px pan it reported 32).",
+    "move_similarity": 0.8,
+    "move_frames": 3,
+    "steady_gate": 0.97,
+    "still_shift_px": 0.4,
+    "still_seconds": 3.0,
+    "reference_decay": 0.02,
+    "min_response": 0.15,
+    "max_shift_fraction": 0.45
+  },
   "counting": {
-    "_comment": "The two carriageways are separated by a concrete barrier running roughly through (0.08,0.92)-(0.55,0.56). Each line must lie entirely inside its own carriageway: a single shared line would only cover the far road partially. Calibrated 2026-08-15, after NYSDOT re-aimed the camera overnight and the frame shifted down by ~0.27 of its height (the barrier used to run through (0.05,0.66)-(0.35,0.47)). The p1->p2 orientation (down and to the right) sets the sign in counter._side and must not be changed, or the directions swap. The far line sits closer to the left edge of the frame on purpose: further down the road, vehicles on the far carriageway get small and the detector picks them up four times less often (310 tracks on x 0.16-0.28 against 72 on x 0.34-0.46).",
+    "_comment": "Fallback manual markup: used only when calibration.enabled=false. The p1->p2 orientation sets the sign in counter._side and must not be changed, otherwise the directions swap over. The coordinates were taken on 2026-08-15 and the camera has been re-aimed since -- going back to manual mode means taking them again.",
     "lines": [
       {
         "name": "I-90 westbound (near)",
@@ -43,7 +72,7 @@
           0.5,
           0.945
         ],
-        "positive_direction": "wrong way",
+        "positive_direction": "against flow",
         "negative_direction": "west"
       },
       {
@@ -57,7 +86,7 @@
           0.795
         ],
         "positive_direction": "east",
-        "negative_direction": "wrong way"
+        "negative_direction": "against flow"
       }
     ]
   },
